@@ -32,7 +32,8 @@ function Handle-Command([string]$Line) {
         if ($Line -eq 'GET') {
             return "OK $(Get-PowerMode)"
         }
-        if ($Line -match '^SET (\d)$') {
+        # Only the three modes the plugin cycles through. 255 (Custom) can be read back but is not settable here.
+        if ($Line -match '^SET ([123])$') {
             Set-PowerMode ([int]$Matches[1])
             return 'OK'
         }
@@ -50,25 +51,45 @@ $identity = New-Object System.Security.Principal.SecurityIdentifier([System.Secu
 $pipeSecurity = New-Object System.IO.Pipes.PipeSecurity
 $pipeSecurity.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($identity, [System.IO.Pipes.PipeAccessRights]::ReadWrite, [System.Security.AccessControl.AccessControlType]::Allow)))
 
-while ($true) {
-    $pipe = New-Object System.IO.Pipes.NamedPipeServerStream(
+function New-Pipe {
+    return New-Object System.IO.Pipes.NamedPipeServerStream(
         $PipeName, [System.IO.Pipes.PipeDirection]::InOut, 1,
         [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::Asynchronous,
         0, 0, $pipeSecurity)
+}
+
+# One pipe instance for the whole run, Disconnect()ed between clients. Disposing and recreating it
+# per client leaves a short window with no pipe at all, in which a client's connect fails outright.
+$pipe = New-Pipe
+while ($true) {
+    $healthy = $true
     try {
         $pipe.WaitForConnection()
         $reader = New-Object System.IO.StreamReader($pipe)
         $writer = New-Object System.IO.StreamWriter($pipe)
         $writer.AutoFlush = $true
 
-        $line = $reader.ReadLine()
+        # This loop serves one client at a time and the pipe is open to every authenticated user, so a
+        # client that connects and never sends anything must not be able to hold it forever.
+        $readTask = $reader.ReadLineAsync()
+        $line = if ($readTask.Wait(2000)) { $readTask.Result } else { $null }
         if ($null -ne $line) {
             $response = Handle-Command $line
             $writer.WriteLine($response)
+            # Disconnect() discards data the client has not read yet. The client closes its end right
+            # after reading the reply, which completes this read; give it a moment to do so.
+            [void]$reader.ReadLineAsync().Wait(1000)
         }
     } catch {
         # Client went away mid-request or similar transient pipe error — just move on.
-    } finally {
-        $pipe.Dispose()
+        $healthy = $false
+    }
+    # (the reader/writer are deliberately not disposed: that would close the pipe itself)
+    if ($healthy) {
+        try { $pipe.Disconnect() } catch { $healthy = $false }
+    }
+    if (-not $healthy) {
+        try { $pipe.Dispose() } catch { }
+        $pipe = New-Pipe
     }
 }
